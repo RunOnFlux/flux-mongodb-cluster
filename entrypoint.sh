@@ -8,6 +8,12 @@ echo "[$(date '+%Y-%m-%d %H:%M:%S')] Starting MongoDB and Node.js controller..."
 MONGO_REPLICA_SET_NAME="${MONGO_REPLICA_SET_NAME:-rs0}"
 MONGO_PORT="${MONGO_PORT:-27017}"
 KEYFILE_PATH="/data/configdb/mongodb-keyfile"
+MONGO_TLS_MODE="${MONGO_TLS_MODE:-disabled}"
+MONGO_TLS_CERTIFICATE_KEY_FILE="${MONGO_TLS_CERTIFICATE_KEY_FILE:-/data/configdb/tls/server.pem}"
+MONGO_TLS_CA_FILE="${MONGO_TLS_CA_FILE:-/data/configdb/tls/ca.pem}"
+export MONGO_TLS_MODE MONGO_TLS_CERTIFICATE_KEY_FILE MONGO_TLS_CA_FILE
+MONGO_TLS_ARGS=()
+MONGOSH_TLS_ARGS=()
 
 # MongoDB authentication
 MONGO_INITDB_ROOT_USERNAME="${MONGO_INITDB_ROOT_USERNAME}"
@@ -26,7 +32,7 @@ wait_for_mongo() {
     log "Waiting for MongoDB to start..."
 
     while [ $attempt -lt $max_attempts ]; do
-        if mongosh --port "${MONGO_PORT}" --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1; then
+        if mongosh --host localhost --port "${MONGO_PORT}" "${MONGOSH_TLS_ARGS[@]}" --quiet --eval "db.adminCommand('ping')" >/dev/null 2>&1; then
             log "MongoDB is ready"
             return 0
         fi
@@ -49,7 +55,7 @@ create_root_user() {
     log "Creating root user '${MONGO_INITDB_ROOT_USERNAME}' using localhost exception..."
 
     # Try to create user directly - if it already exists, mongosh will return an error which we can ignore
-    local result=$(mongosh --port "${MONGO_PORT}" admin --quiet --eval "
+    local result=$(mongosh --host localhost --port "${MONGO_PORT}" "${MONGOSH_TLS_ARGS[@]}" admin --quiet --eval "
         try {
             db.createUser({
                 user: '${MONGO_INITDB_ROOT_USERNAME}',
@@ -169,6 +175,23 @@ setup_keyfile() {
     fi
 }
 
+setup_tls() {
+    # This also rejects unsupported modes and invalid/missing certificate material.
+    if ! node /app/mongo-tls.js; then
+        return 1
+    fi
+    MONGO_TLS_ARGS=()
+    MONGOSH_TLS_ARGS=()
+    if [ "$MONGO_TLS_MODE" != "disabled" ]; then
+        MONGO_TLS_ARGS=(--tlsMode "$MONGO_TLS_MODE"
+            --tlsCertificateKeyFile "$MONGO_TLS_CERTIFICATE_KEY_FILE"
+            --tlsCAFile "$MONGO_TLS_CA_FILE"
+            --tlsAllowConnectionsWithoutCertificates)
+        MONGOSH_TLS_ARGS=(--tls --tlsCAFile "$MONGO_TLS_CA_FILE")
+    fi
+    log "MongoDB TLS mode: $MONGO_TLS_MODE"
+}
+
 # Trap signals for graceful shutdown
 trap_shutdown() {
     log "Received shutdown signal, stopping services..."
@@ -188,6 +211,11 @@ main() {
     fi
 
     log "REPLICA_SET: ${MONGO_REPLICA_SET_NAME}"
+
+    if ! setup_tls; then
+        log "ERROR: Failed to configure MongoDB TLS"
+        exit 1
+    fi
 
     # Setup keyfile for replica set authentication
     if ! setup_keyfile; then
@@ -263,6 +291,7 @@ main() {
         ${BIND_MODE} \
         --port "${MONGO_PORT}" \
         --keyFile "${KEYFILE_PATH}" \
+        "${MONGO_TLS_ARGS[@]}" \
         --dbpath /data/db \
         --logpath /data/db/mongod.log \
         --logappend \
@@ -294,6 +323,7 @@ main() {
                 ${BIND_MODE} \
                 --port "${MONGO_PORT}" \
                 --keyFile "${KEYFILE_PATH}" \
+                "${MONGO_TLS_ARGS[@]}" \
                 --dbpath /data/db \
                 --logpath /data/db/mongod.log \
                 --oplogSize ${OPLOG_SIZE} \

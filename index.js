@@ -4,6 +4,10 @@ const fetch = require('node-fetch');
 const fs = require('fs');
 const { exec } = require('child_process');
 const util = require('util');
+const { tlsConfig, mongoTLSOptions } = require('./mongo-tls');
+
+// Reject invalid modes before the controller starts serving requests.
+tlsConfig();
 
 const execAsync = util.promisify(exec);
 
@@ -178,6 +182,7 @@ async function checkPeersForReplicaSet(peerIPs) {
     try {
       log(`Checking peer: ${peerHostname}...`);
       const peerClient = new MongoClient(peerUri, {
+        ...mongoTLSOptions({ peer: true }),
         serverSelectionTimeoutMS: 3000,
         connectTimeoutMS: 3000
       });
@@ -231,7 +236,7 @@ async function isLeader(peerIPs) {
 async function connectMongo() {
   // Try with authentication first
   try {
-    mongoClient = new MongoClient(MONGO_URI_WITH_AUTH);
+    mongoClient = new MongoClient(MONGO_URI_WITH_AUTH, mongoTLSOptions());
     await mongoClient.connect();
     log('Connected to MongoDB with authentication');
     return mongoClient;
@@ -239,7 +244,7 @@ async function connectMongo() {
     if (error.message.includes('Authentication failed')) {
       log('Authentication failed, trying without auth (localhost exception)...');
       try {
-        mongoClient = new MongoClient(MONGO_URI_NO_AUTH);
+        mongoClient = new MongoClient(MONGO_URI_NO_AUTH, mongoTLSOptions());
         await mongoClient.connect();
         log('Connected to MongoDB without authentication (using localhost exception)');
         return mongoClient;
@@ -321,7 +326,7 @@ async function createRootUserAfterInit() {
     // Reconnect with authentication
     log('Reconnecting with authentication...');
     await mongoClient.close();
-    mongoClient = new MongoClient(MONGO_URI_WITH_AUTH);
+    mongoClient = new MongoClient(MONGO_URI_WITH_AUTH, mongoTLSOptions());
     await mongoClient.connect();
     log('Successfully reconnected with authentication');
     return true;

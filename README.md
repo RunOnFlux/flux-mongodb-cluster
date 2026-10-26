@@ -132,6 +132,66 @@ setting this variable alone does **not** rotate a key already on disk.
 Secure keyfiles originally supplied through `MONGO_KEYFILE_CONTENT` or
 generated randomly are preserved.
 
+### Optional MongoDB TLS
+
+TLS is opt-in. With no new configuration, existing deployments keep accepting
+plaintext connections. Configure `MONGO_TLS_MODE` to choose the migration stage:
+
+| Mode | Incoming MongoDB connections | Outgoing replica/peer connections |
+|------|------------------------------|-----------------------------------|
+| `disabled` (default) | Plaintext | Plaintext |
+| `allowTLS` | Plaintext and TLS | Plaintext, compatible with older members |
+| `preferTLS` | Plaintext and TLS | TLS; all peers must support TLS |
+| `requireTLS` | TLS only | TLS |
+
+The local controller and startup probes use verified TLS whenever TLS is enabled.
+Authentication continues to use the shared keyfile between members and the
+existing username/password for clients. Clients do not need client certificates.
+Mixed modes still permit unencrypted traffic; MDB-02 is fully mitigated only
+once every member requires TLS and all clients use it.
+
+For dual plaintext/TLS support, mount a CA certificate and a PEM containing this
+member's certificate and private key, then set:
+
+```text
+MONGO_TLS_MODE=allowTLS
+MONGO_TLS_CERTIFICATE_KEY_FILE=/certs/server.pem
+MONGO_TLS_CA_FILE=/certs/ca.pem
+```
+
+Alternatively, supply the complete multiline PEM values through
+`MONGO_TLS_CERTIFICATE_KEY_CONTENT` and `MONGO_TLS_CA_CONTENT` in an encrypted
+Enterprise spec. These values are validated and written with mode `400` to the
+configured paths (defaults below) on startup, replacing earlier TLS material at
+those paths. Keep private keys out of public specs and source control. Mounts
+must be writable if using content variables; file-only mounts can be read-only.
+Missing or invalid TLS material stops startup rather than silently disabling TLS.
+
+Use certificates signed by a CA that all members and clients trust. Each member
+should have its own private key. Certificate SANs must cover `localhost` for
+local probes/controller connections, the advertised
+`mongo-<IP-with-dashes>.mongo-cluster` name for replication, and any DNS names or
+IP addresses clients use (including Flux component aliases if used). With the
+same PEM used for inbound and outbound TLS, include both `serverAuth` and
+`clientAuth` extended key usages. New or relocated members need matching
+certificates before joining; certificate issuance/renewal is operator-managed.
+Do not disable certificate or hostname validation to accommodate changing IPs.
+
+Existing clients can keep their connection strings in `allowTLS` and `preferTLS`.
+TLS clients explicitly enable TLS and trust the CA, for example:
+
+```sh
+mongosh 'mongodb://admin@mongo-192-0-2-1.mongo-cluster:27017/?directConnection=true&authSource=admin' \
+  --tls --tlsCAFile /certs/ca.pem --password
+```
+
+For a rolling migration, first deploy `allowTLS` with valid certificates to every
+member. Switch clients to TLS, then move every member to `preferTLS`. Only after
+all members send TLS should you switch to `requireTLS`. Persist each stage in
+the deployment configuration. See MongoDB's
+[rolling TLS upgrade procedure](https://www.mongodb.com/docs/v7.0/tutorial/upgrade-cluster-to-ssl/).
+These settings cover MongoDB traffic; the controller's HTTP API is separate.
+
 ### Environment Variables
 
 | Variable | Description | Default |
@@ -144,6 +204,11 @@ generated randomly are preserved.
 | `MONGO_KEYFILE_PASSPHRASE` | Passphrase for deterministic keyfile generation | Required |
 | `MONGO_KEYFILE_SALT` | Salt for keyfile generation | `mongodb-flux-cluster-salt` |
 | `MONGO_KEYFILE_CONTENT` | Direct keyfile content (overrides passphrase) | - |
+| `MONGO_TLS_MODE` | `disabled`, `allowTLS`, `preferTLS`, or `requireTLS` | `disabled` |
+| `MONGO_TLS_CERTIFICATE_KEY_FILE` | Member certificate and private key PEM path | `/data/configdb/tls/server.pem` |
+| `MONGO_TLS_CA_FILE` | Trusted CA certificate bundle PEM path | `/data/configdb/tls/ca.pem` |
+| `MONGO_TLS_CERTIFICATE_KEY_CONTENT` | Optional multiline certificate/private key PEM, written to the configured file | - |
+| `MONGO_TLS_CA_CONTENT` | Optional multiline CA PEM bundle, written to the configured file | - |
 | `NODE_PUBLIC_IP` | Override auto-detected public IP (optional) | Auto-detected |
 | `MONGO_OPLOG_SIZE` | Oplog size in MB (larger = better rollback protection) | `2048` |
 | `MONGO_WRITE_CONCERN_MAJORITY` | Enable write concern majority (set to `true`) | Disabled |
