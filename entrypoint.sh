@@ -212,6 +212,11 @@ main() {
 
     log "REPLICA_SET: ${MONGO_REPLICA_SET_NAME}"
 
+    if ! node /app/cluster-safety.js; then
+        log "ERROR: Invalid cluster identity or interrupted recovery; preserving data"
+        exit 1
+    fi
+
     if ! setup_tls; then
         log "ERROR: Failed to configure MongoDB TLS"
         exit 1
@@ -300,46 +305,11 @@ main() {
         ${WRITE_CONCERN_PARAMS} \
         --fork
 
-    # Wait for MongoDB to be ready
+    # Rollback failure is not permission to replace local data. MongoDB handles
+    # ordinary rollback itself; unrecoverable divergence needs preserved files.
     if ! wait_for_mongo; then
-        # Check if MongoDB crashed due to rollback failure
-        if grep -q "Invariant failure.*commonPointOpTime" /data/db/mongod.log 2>/dev/null || \
-           grep -q "aborting after invariant.*failure" /data/db/mongod.log 2>/dev/null; then
-            log "ERROR: MongoDB crashed due to rollback failure"
-            log "RECOVERY: Data corrupted beyond repair, performing automatic recovery..."
-
-            # Backup corrupted data
-            BACKUP_DIR="/data/db.corrupted.$(date +%s)"
-            mv /data/db "$BACKUP_DIR" 2>/dev/null || true
-            log "Corrupted data backed up to: $BACKUP_DIR"
-
-            # Create fresh data directory
-            mkdir -p /data/db
-            chown -R mongodb:mongodb /data/db
-
-            log "Starting MongoDB with fresh data - will resync from primary..."
-            mongod \
-                --replSet "${MONGO_REPLICA_SET_NAME}" \
-                ${BIND_MODE} \
-                --port "${MONGO_PORT}" \
-                --keyFile "${KEYFILE_PATH}" \
-                "${MONGO_TLS_ARGS[@]}" \
-                --dbpath /data/db \
-                --logpath /data/db/mongod.log \
-                --oplogSize ${OPLOG_SIZE} \
-                --setParameter "skipShardingConfigurationChecks=true" \
-                ${WRITE_CONCERN_PARAMS} \
-                --fork
-
-            # Wait again
-            if ! wait_for_mongo; then
-                log "ERROR: MongoDB failed to start even after recovery"
-                exit 1
-            fi
-        else
-            log "ERROR: MongoDB failed to start (unknown reason)"
-            exit 1
-        fi
+        log "ERROR: MongoDB failed to start; preserving data for recovery"
+        exit 1
     fi
 
     # Note: User creation will be handled by Node.js after replica set initialization

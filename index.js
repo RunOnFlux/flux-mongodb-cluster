@@ -5,6 +5,7 @@ const fs = require('fs');
 const { exec } = require('child_process');
 const util = require('util');
 const { tlsConfig, mongoTLSOptions } = require('./mongo-tls');
+const { ClusterSafety, peerAuth, equalSecret, probeIdentity, validateIdentity, resyncSource, archiveData, assertNoRecoveryArchive } = require('./cluster-safety');
 
 // Reject invalid modes before the controller starts serving requests.
 tlsConfig();
@@ -34,10 +35,15 @@ const FLUX_API_URL = process.env.FLUX_API_OVERRIDE
 
 // MongoDB connection URIs
 const MONGO_URI_NO_AUTH = `mongodb://localhost:${MONGO_PORT}/?replicaSet=${REPLICA_SET_NAME}&directConnection=true`;
-const MONGO_URI_WITH_AUTH = `mongodb://${MONGO_USER}:${MONGO_PASS}@localhost:${MONGO_PORT}/?replicaSet=${REPLICA_SET_NAME}&directConnection=true`;
+const MONGO_URI_WITH_AUTH = `mongodb://${encodeURIComponent(MONGO_USER)}:${encodeURIComponent(MONGO_PASS)}@localhost:${MONGO_PORT}/?replicaSet=${REPLICA_SET_NAME}&directConnection=true`;
 let mongoClient = null;
 let myIP = null;
 let myHostname = null;
+const safety = new ClusterSafety();
+const auth = peerAuth();
+const seedHosts = (process.env.MONGO_SEED_HOSTS || '').split(',').map(host => host.trim()).filter(Boolean);
+let recoveryRunning = false;
+let usingLocalhostException = false;
 
 // Logging
 function log(message) {
@@ -85,14 +91,13 @@ async function updateHostsFile(peerIPs) {
 // Fetch all IPs from Flux API (including our own)
 async function fetchAllIPs() {
   try {
-    const response = await fetch(FLUX_API_URL);
+    const response = await fetch(FLUX_API_URL, { timeout: 5000, signal: AbortSignal.timeout(5000), size: 1024 * 1024 });
     const data = await response.json();
 
     if (data.status === 'success' && data.data && data.data.length > 0) {
-      const allIPs = data.data
+      const allIPs = [...new Set(data.data
         .map(node => node.ip.split(':')[0])
-        .filter(ip => ip)
-        .sort();
+        .filter(ip => /^\d{1,3}(\.\d{1,3}){3}$/.test(ip)))].sort();
 
       log(`Discovered all IPs from Flux API: ${allIPs.join(', ')}`);
       return allIPs;
@@ -146,109 +151,27 @@ async function canReachSelf() {
   return false;
 }
 
-// Check which peers are reachable
-async function getReachablePeers(peerIPs) {
-  log('Checking which peer nodes are reachable...');
-  const reachable = [];
-
-  for (const peerIP of peerIPs) {
-    try {
-      // Use EXTERNAL_API_PORT for peer-to-peer communication
-      const response = await fetch(`http://${peerIP}:${EXTERNAL_API_PORT}/health`, {
-        signal: AbortSignal.timeout(3000)
-      });
-
-      if (response.ok) {
-        reachable.push(peerIP);
-        log(`Peer ${peerIP} is reachable`);
-      }
-    } catch (error) {
-      log(`Peer ${peerIP} is unreachable: ${error.message}`);
-    }
-  }
-
-  log(`Found ${reachable.length}/${peerIPs.length} reachable peers`);
-  return reachable;
-}
-
-// Check if any peer has an initialized replica set
-async function checkPeersForReplicaSet(peerIPs) {
-  log('Checking if any peer nodes have an initialized replica set...');
-
-  for (const peerIP of peerIPs) {
-    const peerHostname = `mongo-${peerIP.replace(/\./g, '-')}.mongo-cluster`;
-    const peerUri = `mongodb://${peerHostname}:${MONGO_PORT}`;
-
-    try {
-      log(`Checking peer: ${peerHostname}...`);
-      const peerClient = new MongoClient(peerUri, {
-        ...mongoTLSOptions({ peer: true }),
-        serverSelectionTimeoutMS: 3000,
-        connectTimeoutMS: 3000
-      });
-
-      await peerClient.connect();
-
-      try {
-        const admin = peerClient.db('admin');
-        const status = await admin.command({ replSetGetStatus: 1 });
-
-        // If we get here, peer has an initialized replica set
-        await peerClient.close();
-        log(`Peer ${peerHostname} has an initialized replica set`);
-        return true;
-      } catch (cmdError) {
-        await peerClient.close();
-        // NotYetInitialized means no replica set, continue checking
-        if (cmdError.codeName !== 'NotYetInitialized') {
-          log(`Peer ${peerHostname} error: ${cmdError.message}`);
-        }
-      }
-    } catch (connError) {
-      // Can't connect to this peer, skip
-      log(`Cannot connect to peer ${peerHostname}: ${connError.message}`);
-    }
-  }
-
-  log('No peers have an initialized replica set');
-  return false;
-}
-
-// Check if this node is the leader (lowest reachable IP)
-async function isLeader(peerIPs) {
-  const allIPs = [myIP, ...peerIPs].sort();
-
-  // Check if we can reach ourselves via hostname - required to be leader
-  const selfReachable = await canReachSelf();
-
-  if (!selfReachable) {
-    log(`This node (${myHostname}) cannot reach itself via hostname - not eligible for leader`);
-    return false;
-  }
-
-  log(`This node (${myHostname}) can reach itself via hostname - eligible for leader`);
-
-  // We're eligible - check if we're the lowest IP
-  return allIPs[0] === myIP;
-}
-
 // Connect to MongoDB (try with auth first, fall back to no auth)
 async function connectMongo() {
   // Try with authentication first
   try {
     mongoClient = new MongoClient(MONGO_URI_WITH_AUTH, mongoTLSOptions());
     await mongoClient.connect();
+    usingLocalhostException = false;
     log('Connected to MongoDB with authentication');
     return mongoClient;
   } catch (error) {
+    await mongoClient?.close();
     if (error.message.includes('Authentication failed')) {
       log('Authentication failed, trying without auth (localhost exception)...');
       try {
         mongoClient = new MongoClient(MONGO_URI_NO_AUTH, mongoTLSOptions());
         await mongoClient.connect();
+        usingLocalhostException = true;
         log('Connected to MongoDB without authentication (using localhost exception)');
         return mongoClient;
       } catch (noAuthError) {
+        await mongoClient?.close();
         log(`MongoDB connection error (no auth): ${noAuthError.message}`);
         return null;
       }
@@ -276,31 +199,14 @@ async function getReplicaSetStatus() {
   }
 }
 
-// Check if current node is primary
+// Health/read-only API calls must never replace the bootstrap connection.
 async function isPrimary() {
+  if (!mongoClient || mongoClient.topology?.isConnected() === false) return false;
   try {
-    // Ensure we have a valid connection
-    if (!mongoClient || mongoClient.topology?.isConnected() === false) {
-      log('MongoDB client disconnected, reconnecting...');
-      await connectMongo();
-    }
-
-    const admin = mongoClient.db('admin');
-    const result = await admin.command({ hello: 1 });
+    const result = await mongoClient.db('admin').command({ hello: 1 });
     return result.isWritablePrimary === true;
   } catch (error) {
     log(`Error checking primary status: ${error.message}`);
-
-    // Try to reconnect if connection error
-    if (error.message.includes('ECONNREFUSED') || error.message.includes('closed')) {
-      log('Attempting to reconnect to MongoDB...');
-      try {
-        await connectMongo();
-      } catch (reconnectError) {
-        log(`Failed to reconnect: ${reconnectError.message}`);
-      }
-    }
-
     return false;
   }
 }
@@ -328,6 +234,7 @@ async function createRootUserAfterInit() {
     await mongoClient.close();
     mongoClient = new MongoClient(MONGO_URI_WITH_AUTH, mongoTLSOptions());
     await mongoClient.connect();
+    usingLocalhostException = false;
     log('Successfully reconnected with authentication');
     return true;
   } catch (error) {
@@ -447,368 +354,204 @@ function getClusterHostsEntries(useExternalIP = false) {
   }
 }
 
-// Query peers about who they think is PRIMARY
-async function checkPeerPrimaryConsensus(peerIPs) {
-  log('Checking peer consensus on PRIMARY...');
-  const primaryVotes = new Map(); // Map of hostname -> count
-  let reachablePeers = 0;
-
-  for (const peerIP of peerIPs) {
-    try {
-      // Use EXTERNAL_API_PORT for peer-to-peer communication
-      const response = await fetch(`http://${peerIP}:${EXTERNAL_API_PORT}/primary`, {
-        signal: AbortSignal.timeout(3000)
-      });
-
-      if (response.ok) {
-        reachablePeers++;
-        const data = await response.json();
-        const peerThinksPrimary = data.primary; // hostname:port format
-
-        if (peerThinksPrimary) {
-          const count = primaryVotes.get(peerThinksPrimary) || 0;
-          primaryVotes.set(peerThinksPrimary, count + 1);
-          log(`Peer ${peerIP} reports PRIMARY as: ${peerThinksPrimary}`);
-        } else {
-          log(`Peer ${peerIP} reports no PRIMARY`);
-        }
-      }
-    } catch (error) {
-      log(`Cannot reach peer ${peerIP} for consensus check: ${error.message}`);
-    }
+// MongoDB identity is read locally; peers cannot choose or replace the pin.
+async function localIdentity() {
+  const admin = mongoClient.db('admin');
+  // hello is permitted before the first admin user exists. The localhost
+  // exception does not grant replSetGetConfig on an uninitialized server.
+  const hello = await admin.command({ hello: 1 });
+  if (!hello.setName && hello.isreplicaset === true) {
+    return { app: APP_NAME || '', set: REPLICA_SET_NAME, host: `${myHostname}:${MONGO_PORT}`,
+      kind: 'uninitialized', id: safety.expected, members: [], creationAuthorized: safety.creationAuthorized() };
   }
-
-  return {
-    primaryVotes,
-    reachablePeers,
-    totalPeers: peerIPs.length
-  };
-}
-
-// Find which node has the most recent data by comparing oplog timestamps
-async function findNodeWithLatestData(peerIPs) {
-  log('Checking which node has the latest data...');
-
-  const oplogData = new Map(); // Map of IP -> oplog info
-
-  // Get our own oplog timestamp
-  const myOplog = await getLatestOplogTimestamp();
-  if (myOplog) {
-    oplogData.set(myIP, {
-      hostname: myHostname,
-      time: myOplog.time,
-      counter: myOplog.counter
-    });
-    log(`My oplog timestamp: ${myOplog.time}.${myOplog.counter}`);
-  }
-
-  // Query each peer for their oplog timestamp
-  for (const peerIP of peerIPs) {
-    try {
-      // Use EXTERNAL_API_PORT for peer-to-peer communication
-      const response = await fetch(`http://${peerIP}:${EXTERNAL_API_PORT}/oplog`, {
-        signal: AbortSignal.timeout(3000)
-      });
-
-      if (response.ok) {
-        const data = await response.json();
-        if (data.timestamp) {
-          oplogData.set(peerIP, {
-            hostname: data.hostname,
-            time: data.timestamp.time,
-            counter: data.timestamp.counter
-          });
-          log(`Peer ${peerIP} oplog timestamp: ${data.timestamp.time}.${data.timestamp.counter}`);
-        }
-      }
-    } catch (error) {
-      log(`Cannot reach peer ${peerIP} for oplog check: ${error.message}`);
-    }
-  }
-
-  // Find the node with the highest timestamp
-  let latestIP = null;
-  let latestHostname = null;
-  let latestTime = 0;
-  let latestCounter = 0;
-
-  for (const [ip, data] of oplogData.entries()) {
-    if (data.time > latestTime || (data.time === latestTime && data.counter > latestCounter)) {
-      latestIP = ip;
-      latestHostname = data.hostname;
-      latestTime = data.time;
-      latestCounter = data.counter;
-    }
-  }
-
-  if (latestIP) {
-    log(`Node with latest data: ${latestHostname} (${latestIP}) - timestamp: ${latestTime}.${latestCounter}`);
-    return {
-      ip: latestIP,
-      hostname: latestHostname,
-      time: latestTime,
-      counter: latestCounter,
-      isMe: latestIP === myIP
-    };
-  }
-
-  return null;
-}
-
-// Step down and attempt to rejoin the cluster
-async function stepDownAndRejoin(consensusPrimary) {
-  log('SPLIT-BRAIN DETECTED: Attempting to step down and rejoin cluster');
-
+  if (hello.setName && hello.setName !== REPLICA_SET_NAME) throw new Error('Local replica-set name mismatch');
+  let config;
   try {
-    // Step down as PRIMARY
-    log('Stepping down as PRIMARY...');
-    const admin = mongoClient.db('admin');
-
-    try {
-      await admin.command({ replSetStepDown: 60 }); // Step down for 60 seconds
-      log('Successfully stepped down as PRIMARY');
-    } catch (stepDownError) {
-      // If we're not primary, this will fail - that's okay
-      log(`Step down result: ${stepDownError.message}`);
-    }
-
-    // Wait for cluster to stabilize
-    await new Promise(resolve => setTimeout(resolve, 5000));
-
-    // Try to rejoin by forcing a resync with the majority's primary
-    log(`Attempting to reconnect and sync with consensus PRIMARY: ${consensusPrimary}`);
-
-    // Reconnect to MongoDB
-    await mongoClient.close();
-    await connectMongo();
-
-    // Check if we successfully joined
-    await new Promise(resolve => setTimeout(resolve, 3000));
-    const status = await getReplicaSetStatus();
-
-    if (!status.notInitialized && !status.needsAuth) {
-      log('Successfully rejoined the cluster');
-      return true;
-    }
-
-    log('Failed to rejoin cluster normally, initiating nuclear option...');
-    return false;
-
+    config = (await admin.command({ replSetGetConfig: 1 })).config;
   } catch (error) {
-    log(`Error during step-down and rejoin: ${error.message}`);
-    return false;
+    if (error.codeName !== 'NotYetInitialized' && error.code !== 94) throw error;
+    return { app: APP_NAME || '', set: REPLICA_SET_NAME, host: `${myHostname}:${MONGO_PORT}`,
+      kind: 'uninitialized', id: safety.expected, members: [], creationAuthorized: safety.creationAuthorized() };
   }
+  const id = safety.record(config);
+  const status = await admin.command({ replSetGetStatus: 1 });
+  return { app: APP_NAME || '', set: REPLICA_SET_NAME, host: `${myHostname}:${MONGO_PORT}`,
+    kind: 'initialized', id, members: config.members.map(member => member.host),
+    state: status.myState, tooStale: status.tooStale === true,
+    writable: hello.isWritablePrimary === true, primary: hello.primary || null,
+    term: String(status.term), configVersion: config.version };
 }
 
-// Nuclear option: Wipe data and force full resync
-async function nuclearResync(peerIPs) {
-  log('NUCLEAR OPTION: Considering data wipe and full resync');
+function peerAddress(host) {
+  // Advertised replica-set hosts use the deterministic MongoDB naming scheme.
+  const match = /^mongo-(\d{1,3})-(\d{1,3})-(\d{1,3})-(\d{1,3})\.mongo-cluster:(\d+)$/.exec(host);
+  if (!match || match.slice(1, 5).some(part => Number(part) > 255)) {
+    throw new Error(`Unsupported peer host ${host}; refusing recovery`);
+  }
+  const ip = match.slice(1, 5).join('.');
+  return ip;
+}
 
+async function peerIdentity(host, expected = safety.expected) {
+  const ip = peerAddress(host);
+  const identity = await probeIdentity(fetch, `http://${ip}:${EXTERNAL_API_PORT}/cluster-identity`, auth);
+  return validateIdentity(identity, { app: APP_NAME || '', set: REPLICA_SET_NAME, host, expected });
+}
+
+async function directPeerIdentity(host, requireCommitment = false) {
+  const client = new MongoClient(`mongodb://${encodeURIComponent(MONGO_USER)}:${encodeURIComponent(MONGO_PASS)}@${host}/?directConnection=true&authSource=admin`, {
+    ...mongoTLSOptions({ peer: true }), serverSelectionTimeoutMS: 3000, connectTimeoutMS: 3000
+  });
   try {
-    // SAFETY CHECK: Compare our oplog timestamp with peers
-    // Only wipe if we're behind (old/stale data) or truly out of sync
-    const latestDataNode = await findNodeWithLatestData(peerIPs);
-
-    if (latestDataNode) {
-      if (latestDataNode.isMe) {
-        log('ABORT NUCLEAR RESYNC: This node has the LATEST data!');
-        log('Peers should resync from us, not the other way around.');
-        log('This is likely a split-brain where we were the active PRIMARY.');
-        log('Waiting for peers to recognize our authority...');
-        return;
-      }
-
-      log(`Confirmed: Node ${latestDataNode.hostname} has newer data than us`);
-      log(`Their timestamp: ${latestDataNode.time}.${latestDataNode.counter}`);
-
-      const myOplog = await getLatestOplogTimestamp();
-      if (myOplog) {
-        log(`Our timestamp: ${myOplog.time}.${myOplog.counter}`);
-        const timeDiff = latestDataNode.time - myOplog.time;
-        log(`We are ${timeDiff} seconds behind`);
-      }
+    await client.connect();
+    const admin = client.db('admin');
+    const result = await admin.command({ replSetGetConfig: 1,
+      ...(requireCommitment ? { commitmentStatus: true } : {}) });
+    const config = result.config;
+    const { replicaSetId } = require('./cluster-safety');
+    if (config._id !== REPLICA_SET_NAME || replicaSetId(config) !== safety.expected) {
+      throw new Error('Authenticated MongoDB peer belongs to another replica set');
     }
+    return { config, committed: result.commitmentStatus === true, hello: await admin.command({ hello: 1 }) };
+  } finally { await client.close(); }
+}
 
-    // Proceed with nuclear option
-    log('Proceeding with nuclear resync: Wiping data and forcing full resync');
+async function tryInitialBootstrap(peerIPs) {
+  if (safety.expected) return false; // Existing/lost-volume placements may only join.
+  if (!safety.creationAuthorized()) return false; // Only an intentionally authorized seed may initiate.
+  const view = [...new Set([myIP, ...peerIPs])].sort();
+  if (seedHosts.length) throw new Error('Seeded deployments must join their existing replica set');
+  // Discovery failure is not proof that this is a new single-node cluster.
+  const discovered = await fetchAllIPs();
+  if (!discovered.includes(myIP) || JSON.stringify(discovered) !== JSON.stringify(view)) {
+    throw new Error('Fresh bootstrap blocked: incomplete discovery');
+  }
+  const peers = await Promise.all(peerIPs.map(ip => peerIdentity(`mongo-${ip.replace(/\./g, '-')}.mongo-cluster:${MONGO_PORT}`, null)));
+  if (peers.some(peer => peer.kind !== 'uninitialized' || peer.id !== null)) {
+    throw new Error('Fresh bootstrap blocked: an existing replica set must be joined');
+  }
+  if (peers.some(peer => peer.creationAuthorized === true)) throw new Error('Multiple authorized seeds; operator review required');
+  if (!safety.confirm('bootstrap', JSON.stringify(view))) return false;
+  if (!(await canReachSelf())) return false;
+  // Recheck immediately before initiation; never reinitialize an existing pin.
+  if ((await localIdentity()).kind !== 'uninitialized' || safety.expected) return false;
+  safety.consumeCreation();
+  await initializeReplicaSet();
+  await localIdentity();
+  return true;
+}
 
-    // Close MongoDB connection
-    if (mongoClient) {
-      await mongoClient.close();
-      mongoClient = null;
+async function recoverStaleMember(local) {
+  if (process.env.MONGO_AUTO_RESYNC === 'false' || recoveryRunning) return;
+  if (local.state !== 3 || local.tooStale !== true) { safety.reset('resync'); return; }
+  const hosts = [...new Set([...(safety.history?.members || []), ...local.members, ...seedHosts])]
+    .filter(host => host !== local.host && !safety.retired.has(host)).sort();
+  try {
+    if (safety.retired.has(local.host)) throw new Error('Local placement is marked retired');
+    // Retirement is an operator fencing assertion, never inferred from timeouts.
+    // Any live HTTP response from an asserted-retired placement contradicts it.
+    for (const host of safety.retired) {
+      let response;
+      try { response = await fetch(`http://${peerAddress(host)}:${EXTERNAL_API_PORT}/health`,
+        { signal: AbortSignal.timeout(1500), timeout: 1500, redirect: 'error' }); }
+      catch (error) { /* The operator, not this failed probe, asserts fencing. */ }
+      if (response) throw new Error(`Retired placement ${host} still responds; fencing contradicted`);
     }
-
-    // Stop MongoDB process
-    log('Stopping MongoDB process...');
-    await execAsync('pkill -SIGTERM mongod');
-    await new Promise(resolve => setTimeout(resolve, 5000));
-
-    // Wipe data directory (preserve logs)
-    log('Wiping /data/db directory...');
-    await execAsync('rm -rf /data/db/*');
-
-    // Recreate necessary directories
-    await execAsync('mkdir -p /data/db');
-
-    log('Data wiped. Container will restart and resync from scratch.');
-    log('Exiting to trigger container restart...');
-
-    // Exit container - orchestrator will restart it
-    process.exit(1);
-
+    const peers = await Promise.all(hosts.map(host => peerIdentity(host)));
+    const source = resyncSource(local, peers, hosts);
+    const fingerprint = JSON.stringify([local.id, source.host, source.term, local.members.slice().sort()]);
+    if (!safety.confirm('resync', fingerprint)) return;
+    const verified = await directPeerIdentity(source.host, true);
+    if (!verified.committed || !verified.hello.isWritablePrimary || verified.hello.primary !== source.host ||
+        JSON.stringify(verified.config.members.map(member => member.host).sort()) !== JSON.stringify(local.members.slice().sort())) {
+      throw new Error('Recovery source changed or lost primary status');
+    }
+    // Immediately repeat all local/peer checks, not just the earlier observation.
+    const current = await localIdentity();
+    const confirmed = resyncSource(current, await Promise.all(hosts.map(host => peerIdentity(host))), hosts);
+    if (confirmed.host !== source.host || confirmed.term !== source.term) throw new Error('Recovery authority changed');
+    assertNoRecoveryArchive('/data/db');
+    recoveryRunning = true;
+    const pid = Number(fs.readFileSync('/data/db/mongod.lock', 'utf8').trim());
+    if (!Number.isInteger(pid) || pid <= 1) throw new Error('Cannot verify MongoDB process identity');
+    if (fs.readFileSync(`/proc/${pid}/comm`, 'utf8').trim() !== 'mongod') throw new Error('MongoDB PID does not identify mongod');
+    try { await mongoClient.db('admin').command({ shutdown: 1, timeoutSecs: 30 }); }
+    catch (error) {
+      if (!/closed|connection|socket/i.test(error.message)) throw error;
+    }
+    let stopped = false;
+    for (let attempt = 0; attempt < 60; attempt++) {
+      try {
+        process.kill(pid, 0);
+        // A forked mongod can remain an unreaped zombie under Node as PID 1.
+        // It has exited and holds no files; kill(pid, 0) alone cannot detect it.
+        const stat = fs.readFileSync(`/proc/${pid}/stat`, 'utf8');
+        if (stat.slice(stat.lastIndexOf(')') + 2, stat.lastIndexOf(')') + 3) === 'Z') { stopped = true; break; }
+      }
+      catch (error) { if (['ESRCH', 'ENOENT'].includes(error.code)) { stopped = true; break; } throw error; }
+      await new Promise(resolve => setTimeout(resolve, 500));
+    }
+    if (!stopped) throw new Error('MongoDB did not stop; data preserved');
+    const archive = archiveData('/data/db');
+    log(`Archived stale member data at ${archive}; restarting for MongoDB initial sync`);
+    process.exit(0);
   } catch (error) {
-    log(`FATAL: Nuclear resync failed: ${error.message}`);
-    log('Manual intervention required');
-    throw error;
+    safety.reset('resync');
+    log(`AUTOMATIC RESYNC BLOCKED: ${error.message}`);
+    // If shutdown began, never continue operating or moving partial data.
+    if (recoveryRunning) process.exit(1);
   }
 }
 
-// Reconcile replica set membership
+// MongoDB elections/rollback decide leadership. HTTP evidence never steps down a
+// PRIMARY, forces a minority configuration, or authorizes deletion.
 async function reconcileReplicaSet(peerIPs) {
-  // Update /etc/hosts with peer hostnames (needed for DNS resolution)
   await updateHostsFile(peerIPs);
-
-  const isPrimaryNow = await isPrimary();
-
-  if (!isPrimaryNow) {
-    log('Not primary, skipping reconciliation');
+  const local = await localIdentity();
+  if (local.kind === 'uninitialized') {
+    try { await tryInitialBootstrap(peerIPs); }
+    catch (error) { safety.reset('bootstrap'); log(error.message); }
     return;
   }
-
-  // SPLIT-BRAIN DETECTION: Only PRIMARY nodes check peer consensus
-  // This prevents split-brain scenarios where multiple nodes think they're primary
-  const allIPs = await fetchAllIPs();
-  const totalKnownNodes = allIPs.length;
-
-  if (totalKnownNodes > 1) {
-    const consensus = await checkPeerPrimaryConsensus(peerIPs);
-    const { primaryVotes, reachablePeers, totalPeers } = consensus;
-
-    // Calculate majority threshold (>50% of ALL known nodes)
-    const majorityThreshold = Math.floor(totalKnownNodes / 2) + 1;
-
-    log(`Consensus check: ${reachablePeers} reachable peers out of ${totalPeers} total (${totalKnownNodes} known nodes)`);
-
-    // Check if majority of peers agree on a different PRIMARY
-    let consensusPrimary = null;
-    let consensusCount = 0;
-
-    for (const [primary, count] of primaryVotes.entries()) {
-      if (count >= majorityThreshold) {
-        consensusPrimary = primary;
-        consensusCount = count;
-        break;
-      }
-    }
-
-    if (consensusPrimary) {
-      const myPrimaryHost = `${myHostname}:${MONGO_PORT}`;
-
-      if (consensusPrimary !== myPrimaryHost) {
-        log(`SPLIT-BRAIN DETECTED: ${consensusCount}/${totalKnownNodes} nodes think ${consensusPrimary} is PRIMARY, but I think I am (${myPrimaryHost})`);
-
-        // Attempt to step down and rejoin
-        const rejoinSuccess = await stepDownAndRejoin(consensusPrimary);
-
-        if (!rejoinSuccess) {
-          // Nuclear option: wipe data and full resync
-          // Pass peerIPs so we can check who has the latest data
-          await nuclearResync(peerIPs);
-        }
-
-        return; // Exit reconciliation after handling split-brain
-      } else {
-        log(`Consensus confirmed: Majority agrees I am PRIMARY`);
-      }
-    } else {
-      log(`No majority consensus on PRIMARY (need ${majorityThreshold}/${totalKnownNodes} votes)`);
-    }
+  await recoverStaleMember(local);
+  if (local.state !== 1 || !local.writable) return;
+  const config = await getReplicaSetConfig();
+  if (!config) return;
+  safety.record(config);
+  // Remember configured members; Flux omission/failure is never removal authority.
+  // Add one voting member per normal MongoDB reconfiguration (never force:true).
+  const candidates = [...new Set([...peerIPs.map(ip => `mongo-${ip.replace(/\./g, '-')}.mongo-cluster:${MONGO_PORT}`), ...seedHosts])].sort();
+  for (const key of safety.confirmations.keys()) {
+    if (key.startsWith('add:') && !candidates.includes(key.slice(4))) safety.reset(key);
   }
-
-  // Try to get config, if auth fails, reconnect
-  let config = await getReplicaSetConfig();
-
-  if (!config) {
-    // Might be an authentication issue after PRIMARY election
-    // Try reconnecting with auth
-    log('Failed to get replica set config, attempting to reconnect with authentication...');
+  for (const host of candidates) {
+    if (safety.retired.has(host)) continue;
+    if (config.members.some(member => member.host === host)) continue;
     try {
-      await mongoClient.close();
-      await connectMongo();
-      config = await getReplicaSetConfig();
-
-      if (config) {
-        log('Successfully reconnected and retrieved config');
-      } else {
-        log('Still cannot get config after reconnect, skipping reconciliation');
-        return;
-      }
-    } catch (error) {
-      log(`Error reconnecting: ${error.message}`);
+      // Existing legacy members may join via authenticated MongoDB checks even
+      // without the new signed API. They cannot authorize disaster recovery.
+      const client = new MongoClient(`mongodb://${host}/?directConnection=true`, {
+        ...mongoTLSOptions({ peer: true }), serverSelectionTimeoutMS: 3000, connectTimeoutMS: 3000
+      });
+      let hello;
+      try { await client.connect(); hello = await client.db('admin').command({ hello: 1 }); }
+      finally { await client.close(); }
+      if (hello.setName) await directPeerIdentity(host); // Refuse foreign initialized sets.
+      else if (!(hello.isreplicaset && hello.isWritablePrimary === false)) continue;
+      if (!safety.confirm(`add:${host}`, JSON.stringify([local.id, config.version, candidates]))) continue;
+      if (!(await isPrimary())) return;
+      const fresh = await getReplicaSetConfig();
+      if (!fresh) return;
+      safety.record(fresh);
+      if (fresh.members.some(member => member.host === host)) continue;
+      const next = { ...fresh, version: fresh.version + 1,
+        members: [...fresh.members, { _id: Math.max(...fresh.members.map(member => member._id)) + 1, host }] };
+      await mongoClient.db('admin').command({ replSetReconfig: next, maxTimeMS: 10000 });
+      safety.record(next);
+      safety.reset(`add:${host}`);
+      log(`Added member ${host}; MongoDB will perform initial sync`);
       return;
-    }
-  }
-
-  // Convert IPs to hostnames for comparison
-  const currentMembers = config.members.map(m => m.host.split(':')[0]);
-  const peerHostnames = peerIPs.map(ip => `mongo-${ip.replace(/\./g, '-')}.mongo-cluster`);
-  const desiredMembers = [myHostname, ...peerHostnames];
-
-  // Members to add
-  const toAdd = desiredMembers.filter(hostname => !currentMembers.includes(hostname));
-
-  // Members to remove (excluding self)
-  const toRemove = currentMembers.filter(hostname =>
-    hostname !== myHostname &&
-    !desiredMembers.includes(hostname)
-  );
-
-  if (toAdd.length === 0 && toRemove.length === 0) {
-    log('Replica set membership is in sync');
-    return;
-  }
-
-  // Add new members
-  for (const hostname of toAdd) {
-    try {
-      const maxId = Math.max(...config.members.map(m => m._id));
-      config.members.push({ _id: maxId + 1, host: `${hostname}:${MONGO_PORT}` });
-      log(`Adding member: ${hostname}:${MONGO_PORT}`);
-    } catch (error) {
-      log(`Error preparing to add ${hostname}: ${error.message}`);
-    }
-  }
-
-  // Remove members
-  for (const hostname of toRemove) {
-    const index = config.members.findIndex(m => m.host.startsWith(hostname));
-    if (index !== -1) {
-      config.members.splice(index, 1);
-      log(`Removing member: ${hostname}:${MONGO_PORT}`);
-    }
-  }
-
-  // Note: Do NOT recalculate member IDs - MongoDB doesn't allow changing _id of existing members
-  // Member IDs don't need to be sequential, they just need to be unique
-
-  // Update configuration
-  try {
-    config.version++;
-    const admin = mongoClient.db('admin');
-    await admin.command({ replSetReconfig: config });
-    log('Replica set reconfigured successfully');
-  } catch (error) {
-    log(`Error reconfiguring replica set: ${error.message}`);
-
-    // Detect split-brain: Different replica set IDs
-    if (error.message.includes('Our replica set ID did not match') ||
-        error.message.includes('replSetId') && error.message.includes('requestTargetReplSetId')) {
-      log('SPLIT-BRAIN DETECTED: Attempting to add member from different replica set');
-      log('This indicates multiple independent replica sets were initialized');
-
-      // Trigger nuclear resync to join the correct replica set
-      await nuclearResync(peerIPs);
-    }
+    } catch (error) { safety.reset(`add:${host}`); log(`Member ${host} not added: ${error.message}`); }
   }
 }
 
@@ -816,10 +559,24 @@ async function reconcileReplicaSet(peerIPs) {
 async function reconciliationLoop() {
   while (true) {
     try {
+      if (!mongoClient || mongoClient.topology?.isConnected() === false) await connectMongo();
+      if (usingLocalhostException && !safety.expected && safety.creationAttempted()) {
+        const hello = await mongoClient.db('admin').command({ hello: 1 });
+        // Finish creating the first user after a slow initial election. This
+        // continuation never retries replSetInitiate or authorizes a new set.
+        if (hello.setName === REPLICA_SET_NAME && hello.isWritablePrimary) await createRootUserAfterInit();
+      }
       const peerIPs = await fetchPeerIPs();
       await reconcileReplicaSet(peerIPs);
     } catch (error) {
+      safety.reset('bootstrap');
+      safety.reset('resync');
+      for (const key of safety.confirmations.keys()) { if (key.startsWith('add:')) safety.reset(key); }
       log(`Reconciliation error: ${error.message}`);
+      if (error.code === 13 || error.code === 18) {
+        await mongoClient?.close();
+        await connectMongo();
+      }
     }
 
     await new Promise(resolve => setTimeout(resolve, RECONCILE_INTERVAL));
@@ -866,14 +623,13 @@ async function bootstrap() {
   // Determine which IP to use for cluster operations
   // For local testing (FLUX_API_OVERRIDE set), use private IP
   // For production (Flux network), use public IP
-  if (process.env.FLUX_API_OVERRIDE) {
+  if (process.env.NODE_PUBLIC_IP) {
+    myIP = process.env.NODE_PUBLIC_IP;
+    log(`Using NODE_PUBLIC_IP from environment: ${myIP}`);
+  } else if (process.env.FLUX_API_OVERRIDE) {
     // Local testing mode - use private IP
     myIP = privateIP;
     log(`Local testing mode detected (FLUX_API_OVERRIDE set), using private IP: ${myIP}`);
-  } else if (process.env.NODE_PUBLIC_IP) {
-    // Manual override
-    myIP = process.env.NODE_PUBLIC_IP;
-    log(`Using NODE_PUBLIC_IP from environment: ${myIP}`);
   } else {
     // Production mode - detect public IP
     const publicIP = await getPublicIP();
@@ -931,200 +687,15 @@ async function bootstrap() {
     process.exit(1);
   }
 
-  // Check if replica set is initialized
-  const status = await getReplicaSetStatus();
-
-  if (status.needsAuth) {
-    // Replica set exists but we need authentication
-    log('Replica set already initialized, reconnecting with authentication...');
-    await mongoClient.close();
-    await connectMongo();
-  } else if (status.notInitialized) {
-    log('Replica set not initialized');
-
-    // Fetch peers and determine leader
-    const peerIPs = await fetchPeerIPs();
-
-    // SAFETY CHECK: Before initializing, check if any peer already has a replica set
-    // This prevents a new node with lower IP from creating a conflicting replica set
-    const peerHasReplicaSet = await checkPeersForReplicaSet(peerIPs);
-
-    if (peerHasReplicaSet) {
-      log('A peer node already has an initialized replica set, waiting to join...');
-      // Wait for this node to be added to the replica set
-      let initialized = false;
-      for (let i = 0; i < 30; i++) { // Max 5 minutes
-        await new Promise(resolve => setTimeout(resolve, 10000));
-        const newStatus = await getReplicaSetStatus();
-        if (!newStatus.notInitialized) {
-          initialized = true;
-          log('Successfully joined existing replica set');
-          break;
-        }
-        log('Waiting to be added to existing replica set...');
-      }
-
-      if (!initialized) {
-        log('WARNING: Not added to replica set after 5 minutes');
-      }
-
-      // Reconnect with authentication
-      log('Reconnecting with authentication...');
-      await mongoClient.close();
-      await connectMongo();
-    } else {
-      // No peer has a replica set, proceed with leader election
-      const leader = await isLeader(peerIPs);
-
-      if (leader) {
-        log('This node is the leader, initializing replica set');
-        await initializeReplicaSet();
-      } else {
-        log('Not the leader, waiting for replica set to be initialized by leader');
-
-        // Wait for leader to initialize (poll every 10 seconds)
-        let initialized = false;
-        for (let i = 0; i < 30; i++) { // Max 5 minutes
-          await new Promise(resolve => setTimeout(resolve, 10000));
-          const newStatus = await getReplicaSetStatus();
-          if (!newStatus.notInitialized) {
-            initialized = true;
-            log('Replica set has been initialized by leader');
-            break;
-          }
-          log('Still waiting for leader to initialize replica set...');
-        }
-
-        if (!initialized) {
-          log('WARNING: Replica set not initialized after 5 minutes');
-          log('Checking if leader is reachable or if we should take over...');
-
-          // Check which peers are actually reachable
-          const reachablePeers = await getReachablePeers(peerIPs);
-          const reachableIPs = [myIP, ...reachablePeers].sort();
-
-          log(`Reachable nodes: ${reachableIPs.join(', ')}`);
-
-          // If we're the lowest reachable IP, become the leader
-          if (reachableIPs[0] === myIP) {
-            log('This node is the lowest reachable IP, taking over as leader');
-            const canBeLeader = await canReachSelf();
-
-            if (canBeLeader) {
-              log('Self-reachability check passed, initializing replica set');
-              await initializeReplicaSet();
-              initialized = true;
-            } else {
-              log('ERROR: Cannot reach self, cannot become leader');
-            }
-          } else {
-            log(`Lowest reachable IP is ${reachableIPs[0]}, continuing to wait...`);
-          }
-        }
-
-        if (initialized) {
-          // Reconnect with authentication now that replica set is initialized
-          log('Reconnecting with authentication...');
-          await mongoClient.close();
-          await connectMongo();
-        }
-      }
-    }
-  } else {
-    log('Replica set already initialized');
-
-    // Ensure we're connected with authentication
-    // If we connected without auth (localhost exception), reconnect with auth
-    try {
-      const admin = mongoClient.db('admin');
-      await admin.command({ ping: 1 });
-      log('Already authenticated to MongoDB');
-    } catch (error) {
-      log('Not authenticated, reconnecting with credentials...');
-      mongoClient.close();
-      await connectMongo();
-    }
-
-    // SELF-HEALING: Check if we're in a split-brain situation
-    // If majority of replica set is unreachable and we're not primary, force reconfig
-    try {
-      const admin = mongoClient.db('admin');
-      const rsStatus = await admin.command({ replSetGetStatus: 1 });
-      const members = rsStatus.members || [];
-      const totalMembers = members.length;
-      const reachableMembers = members.filter(m => m.health === 1).length;
-      const hasNoPrimary = !members.some(m => m.state === 1);
-      const iAmPrimary = members.some(m => m.self && m.state === 1);
-
-      if (totalMembers > 1 && reachableMembers === 1 && hasNoPrimary) {
-        log(`WARNING: Split-brain detected! ${reachableMembers}/${totalMembers} members reachable, no PRIMARY`);
-
-        // SAFETY CHECK: Before force-reconfiguring, check if peers have newer data
-        // If they do, we should NOT become PRIMARY - we should resync from them
-        const peerIPs = await fetchPeerIPs();
-        const latestDataNode = await findNodeWithLatestData(peerIPs);
-
-        if (latestDataNode && !latestDataNode.isMe) {
-          log(`ABORT force-reconfig: Peer ${latestDataNode.hostname} has newer data`);
-          log(`Peer timestamp: ${latestDataNode.time}.${latestDataNode.counter}`);
-          const myOplog = await getLatestOplogTimestamp();
-          if (myOplog) {
-            log(`Our timestamp: ${myOplog.time}.${myOplog.counter}`);
-            const timeDiff = latestDataNode.time - myOplog.time;
-            log(`We are ${timeDiff} seconds behind - waiting to resync from peers`);
-          }
-          log('Will wait for peers to add us back to the replica set');
-        } else {
-          log('Self-healing: Force-reconfiguring to single-node replica set');
-
-          const config = await admin.command({ replSetGetConfig: 1 });
-          const selfMember = members.find(m => m.self);
-
-          if (selfMember) {
-            const newConfig = {
-              ...config.config,
-              version: config.config.version + 1,
-              members: [config.config.members.find(m => m._id === selfMember._id)]
-            };
-
-            await admin.command({ replSetReconfig: newConfig, force: true });
-            log('Self-healing: Successfully reconfigured as single-node replica set');
-            log('Waiting for PRIMARY election...');
-            await new Promise(resolve => setTimeout(resolve, 5000));
-          }
-        }
-      } else if (iAmPrimary) {
-        // I'm PRIMARY - check if peers have newer data than me
-        // This handles the case where old PRIMARY comes back after new PRIMARY was elected
-        const peerIPs = await fetchPeerIPs();
-        if (peerIPs.length > 0) {
-          const latestDataNode = await findNodeWithLatestData(peerIPs);
-
-          if (latestDataNode && !latestDataNode.isMe) {
-            log(`WARNING: I am PRIMARY but peer ${latestDataNode.hostname} has newer data!`);
-            log(`Peer timestamp: ${latestDataNode.time}.${latestDataNode.counter}`);
-            const myOplog = await getLatestOplogTimestamp();
-            if (myOplog) {
-              log(`Our timestamp: ${myOplog.time}.${myOplog.counter}`);
-              const timeDiff = latestDataNode.time - myOplog.time;
-              log(`We are ${timeDiff} seconds behind`);
-
-              if (timeDiff > 0) {
-                log('Old PRIMARY detected: Stepping down to allow newer PRIMARY to take over');
-                try {
-                  await admin.command({ replSetStepDown: 300 }); // Step down for 5 minutes
-                  log('Successfully stepped down as PRIMARY');
-                } catch (stepDownError) {
-                  log(`Step down error: ${stepDownError.message}`);
-                }
-              }
-            }
-          }
-        }
-      }
-    } catch (error) {
-      log(`Error during split-brain check: ${error.message}`);
-    }
+  // Pin only our own MongoDB identity. Initialized deployments keep their
+  // original identity; empty pinned replacements must wait for initial sync.
+  try {
+    const local = await localIdentity();
+    if (local.kind === 'initialized') log(`Pinned MongoDB replicaSetId: ${local.id}`);
+    else log('Uninitialized member: checking for safe creation or waiting to join');
+  } catch (error) {
+    if (error.code !== 13 && error.code !== 18) throw error;
+    log('Waiting for initial sync to provide the existing admin credentials');
   }
 
   // Start reconciliation loop
@@ -1134,6 +705,19 @@ async function bootstrap() {
 
 // REST API
 const app = express();
+
+app.get('/cluster-identity', async (req, res) => {
+  try {
+    const nonce = req.get('X-Flux-Probe-Nonce');
+    if (!/^[0-9a-f]{64}$/.test(nonce || '') || !equalSecret(auth.token(), req.get('X-Flux-Cluster-Probe'))) {
+      return res.status(403).json({ error: 'Authenticated identity probe required' });
+    }
+    const body = JSON.stringify(await localIdentity());
+    res.set('Cache-Control', 'no-store');
+    res.set('X-Flux-Identity-Signature', auth.signature(nonce, body));
+    res.type('json').send(body);
+  } catch (error) { res.status(503).json({ error: 'Local identity unavailable' }); }
+});
 
 app.get('/health', (req, res) => {
   res.json({ status: 'ok', timestamp: new Date().toISOString() });
@@ -1230,8 +814,7 @@ app.listen(API_PORT, () => {
   bootstrap().catch(error => {
     log(`FATAL: Bootstrap failed: ${error.message}`);
     log(`Stack trace: ${error.stack}`);
-    log('Container will stay running for debugging. Check logs above for details.');
-    // Keep the API server running so we can inspect the state
+    process.exit(1);
   });
 });
 

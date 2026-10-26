@@ -24,6 +24,7 @@ RUN npm ci --omit=dev
 # Copy application files
 COPY index.js ./
 COPY mongo-tls.js ./
+COPY cluster-safety.js ./
 COPY entrypoint.sh /usr/local/bin/entrypoint.sh
 
 # Ensure the script is executable

@@ -6,6 +6,7 @@ and containers with networking disabled. Publishes no ports.
 from pathlib import Path
 import secrets
 import subprocess
+import sys
 import tempfile
 
 REPO = Path(__file__).resolve().parents[1]
@@ -31,23 +32,27 @@ with tempfile.TemporaryDirectory(prefix=PREFIX) as folder:
         '-extfile', str(root/'server.ext'), '-out', str(root/'server.crt'))
     pem = (root/'server.key').read_text() + (root/'server.crt').read_text()
     # Files mounted here are disposable, contain no production secrets, and never leave the host.
-    modes = ['disabled', 'allowTLS', 'preferTLS', 'requireTLS']
+    modes = sys.argv[1:] or ['disabled', 'allowTLS', 'preferTLS', 'requireTLS']
+    assert all(mode in ['disabled', 'allowTLS', 'preferTLS', 'requireTLS'] for mode in modes)
     try:
         result = run('docker', 'run', '--pull=never', '--rm', '--network', 'none',
                      '-v', f'{REPO}:/proof-code:ro', '--entrypoint', 'node', IMAGE,
-                     '--test', '/proof-code/tests/keyfile.test.js', '/proof-code/tests/tls.test.js', timeout=60)
-        print(result.stdout, flush=True)
+                     '--test', '/proof-code/tests/keyfile.test.js', '/proof-code/tests/tls.test.js',
+                     '/proof-code/tests/cluster-safety.test.js', '/proof-code/tests/recovery.test.js', timeout=60)
+        print('\n'.join(result.stdout.splitlines()[-9:]), flush=True)
         for mode in modes:
             name = f'{PREFIX}-{mode.lower()}'
-            command = ['docker', 'run', '--pull=never', '--rm', '-d', '--name', name,
-                       '--network', 'none', '--memory', '768m',
+            command = ['docker', 'run', '--pull=never', '-d', '--name', name,
+                       '--network', 'none', '--memory', '1g',
                        '--tmpfs', '/data/db:rw,size=512m', '--tmpfs', '/data/configdb:rw,size=4m',
                        '--add-host', 'api.runonflux.io:127.0.0.1',
                        '-v', f'{REPO}:/proof-code:ro',
                        '-v', f'{REPO}/index.js:/app/index.js:ro',
                        '-v', f'{REPO}/mongo-tls.js:/app/mongo-tls.js:ro',
+                       '-v', f'{REPO}/cluster-safety.js:/app/cluster-safety.js:ro',
                        '-e', 'APP_NAME=tls-smoke', '-e', 'NODE_PUBLIC_IP=127.0.0.1',
                        '-e', 'TEST_PUBLIC_IP=127.0.0.1', '-e', 'MONGO_OPLOG_SIZE=32',
+                       '-e', 'FLUX_API_OVERRIDE=http://127.0.0.1:4000', '-e', 'RECONCILE_INTERVAL=1000',
                        '-e', 'MONGO_INITDB_ROOT_USERNAME=proofadmin',
                        '-e', 'MONGO_INITDB_ROOT_PASSWORD=disposable-proof-password',
                        '-e', 'MONGO_KEYFILE_PASSPHRASE=disposable-proof-key']
@@ -55,7 +60,10 @@ with tempfile.TemporaryDirectory(prefix=PREFIX) as folder:
                 command += ['-e', f'MONGO_TLS_MODE={mode}',
                             '-e', 'MONGO_TLS_CERTIFICATE_KEY_CONTENT=' + pem,
                             '-e', 'MONGO_TLS_CA_CONTENT=' + (root/'ca.pem').read_text()]
-            command += ['--entrypoint', 'bash', IMAGE, '/proof-code/entrypoint.sh']
+            command += ['--entrypoint', 'bash', IMAGE, '-c',
+                        'node -e \'require("fs").writeFileSync("/tmp/proof-token",require("crypto").randomBytes(32),{mode:384})\' '
+                        '&& node /app/cluster-safety.js authorize-new-cluster --confirm-new-cluster tls-smoke --operator-token-file /tmp/proof-token '
+                        '&& { node /proof-code/tests/discovery-fixture.cjs & exec bash /proof-code/entrypoint.sh; }']
             run(*command)
             containers.append(name)
         script = r'''
@@ -113,5 +121,6 @@ async function check(options) {
         raise
     finally:
         for name in containers:
-            run('docker', 'stop', '--time=0', name)
+            subprocess.run(['docker', 'stop', '--time=0', name], text=True, capture_output=True, timeout=30)
+            subprocess.run(['docker', 'rm', name], text=True, capture_output=True, timeout=30)
         print('Disposable containers and certificate material cleaned up', flush=True)

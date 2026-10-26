@@ -3,7 +3,7 @@
 ![MongoDB](https://img.shields.io/badge/MongoDB-7.0-green.svg)
 ![Docker](https://img.shields.io/badge/Docker-required-blue.svg)
 
-This project creates a self-configuring, highly-available MongoDB replica set that dynamically discovers its members through the Flux API. The cluster automatically adapts to nodes being added or removed from the environment.
+This project creates a self-configuring, highly-available MongoDB replica set that discovers new members through the Flux API. MongoDB manages elections and replication; retiring existing members requires explicit administration.
 
 ## Prerequisites
 
@@ -16,6 +16,11 @@ The container uses Node.js 24 LTS. For local controller development, use Node.js
 Run `npm test` and `npm audit --omit=dev` before submitting dependency updates.
 
 ## Quick Start
+
+Read [cluster identity and recovery](CLUSTER_SAFETY.md) before rollout. Existing
+initialized sets retain their identity. A genuinely new set requires one-time
+operator authorization on one seed; empty replacements wait to join. Persist
+the verified `EXPECTED_REPLICA_SET_ID` in deployment configuration.
 
 ### Production Deployment on Flux Network
 
@@ -204,6 +209,11 @@ These settings cover MongoDB traffic; the controller's HTTP API is separate.
 | `MONGO_KEYFILE_PASSPHRASE` | Passphrase for deterministic keyfile generation | Required |
 | `MONGO_KEYFILE_SALT` | Salt for keyfile generation | `mongodb-flux-cluster-salt` |
 | `MONGO_KEYFILE_CONTENT` | Direct keyfile content (overrides passphrase) | - |
+| `EXPECTED_REPLICA_SET_ID` | Verified 24-character MongoDB replicaSetId, pinned outside volumes | Existing local identity; otherwise join only |
+| `MONGO_PEER_SECRET` | Shared secret for signed peer evidence | Admin password |
+| `MONGO_AUTO_RESYNC` | Archive/resync a confirmed too-stale member; `false` disables | `true` |
+| `MONGO_SEED_HOSTS` | Comma-separated advertised member host:port addresses | - |
+| `MONGO_RETIRED_HOSTS` | Advertised host:port addresses explicitly fenced by the operator | - |
 | `MONGO_TLS_MODE` | `disabled`, `allowTLS`, `preferTLS`, or `requireTLS` | `disabled` |
 | `MONGO_TLS_CERTIFICATE_KEY_FILE` | Member certificate and private key PEM path | `/data/configdb/tls/server.pem` |
 | `MONGO_TLS_CA_FILE` | Trusted CA certificate bundle PEM path | `/data/configdb/tls/ca.pem` |
@@ -223,14 +233,14 @@ These settings cover MongoDB traffic; the controller's HTTP API is separate.
 1. **IP Detection**: Automatically detects public IP using ipify.org or ip-api.com (can be overridden with `NODE_PUBLIC_IP` env var)
 2. **MongoDB Startup**: Generates keyfile and starts MongoDB with replica set configuration
 3. **Discovery Phase**: Calls `https://api.runonflux.io/apps/location/{APP_NAME}` to get all cluster member IPs
-4. **Leader Election**: Determines leader using lowest IP address for consistent initialization
-5. **Replica Set Init**: Leader node initializes replica set and creates admin user
+4. **Creation Authorization**: An explicitly authorized seed confirms fresh peer evidence
+5. **Replica Set Init**: The seed creates the set/admin user; replacements only join the pinned identity
 6. **REST API**: Starts HTTP API on port 3000 for monitoring
 
 ### Dynamic Membership
 
 - **Background Process**: Continuously monitors Flux API (every 30 seconds by default)
-- **Automatic Removal**: Removes nodes from replica set when they're no longer in the API response
+- **Preserved Membership**: Discovery omissions never remove configured voting members
 - **Self-Registration**: New nodes automatically join the cluster when they start up
 - **Primary-Only Operations**: Only PRIMARY nodes perform cluster management operations
 
@@ -274,7 +284,7 @@ curl http://node-ip:{API_PORT}/hosts?external=true
 The Node.js controller manages three main phases:
 
 - **Initialization**: Keyfile generation and MongoDB startup (handled by entrypoint.sh)
-- **Bootstrap**: IP detection, API discovery, leader election, and replica set initialization
+- **Bootstrap**: IP detection, API discovery, identity checks, and explicitly authorized initial creation
 - **Reconciliation**: Background loop that maintains cluster membership
 
 ### Access MongoDB
